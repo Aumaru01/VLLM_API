@@ -51,7 +51,7 @@ VLLM_API/
 │   ├── funtion.py               # Result save/load, task-id generation, disk scan
 │   ├── sentiment_funtion.py     # Sentiment helpers
 │   ├── ner_funtion.py           # NER helpers
-│   ├── wordcloud_funtion.py     # Word cloud text cleaning, prompt, JSON schema, aggregation
+│   ├── wordcloud_funtion.py     # Word cloud text cleaning, prompts, JSON schemas, aggregation, merge step
 │   ├── logger.py                # Logging setup
 │   └── hf_model_downloader.py   # Optional Hugging Face model downloader
 ├── sentiment_prompt/            # Sentiment prompt .txt files (default.txt, ...)
@@ -206,14 +206,16 @@ The rows are cleaned and converted to JSON records, appended to the chosen syste
 
 ### `POST /wordcloud`
 Queue word-cloud keyword extraction across many texts.
-- Body: `[{"id": "...", "text": "..."}, ...]` — at most 1000 rows are used; if more are sent, only the first 1000 are kept (the response reports `input_rows`, `used_rows`, `trimmed`)
-- Query params: `max_tokens` (optional, default `1024` per text), `temperature` (optional)
-- Each text is first cleaned by `clean_wordcloud_text()` in `utils/wordcloud_funtion.py` (HTML tags/entities/script, URLs, emails, @mentions, emoji, invisible characters, elongated characters like `มากกกก`, ellipses and repeated punctuation; hashtags keep their word without `#`). Rows that are empty after cleaning are skipped.
+- Body: `[{"id": "...", "text": "..."}, ...]`
+- Query params: `merge_words` (optional, default `true`), `max_tokens` (optional, default `1024` per text), `temperature` (optional)
+- In the router, every text is first cleaned by `clean_wordcloud_text()` in `utils/wordcloud_funtion.py` (HTML tags/entities/script, URLs, emails, @mentions, emoji, invisible characters, elongated characters like `มากกกก`, ellipses and repeated punctuation; hashtags keep their word without `#`) and rows that are empty after cleaning are dropped. Only then are the first 1000 remaining rows kept (the response reports `input_rows`, `empty_rows`, `used_rows`, `trimmed`). Returns 422 if every row is empty after cleaning.
 - Each text is sent to the model (one batched vLLM call, JSON-schema constrained) to extract keywords with how often they appear; counts of the same word (case/whitespace-insensitive) are then summed across all texts.
-- Returns (once done) a result with `input_rows`, `used_rows`, `trimmed`, `unique_words`, `words` (`[{"word", "count"}, ...]` sorted by count, highest first), `per_id` (words per input row), and `failed_ids` (rows whose model output was not valid JSON)
+- Per-row retry: a row whose model output is not valid JSON (or has no `words` list) is re-sent up to 3 more times (`WORDCLOUD_ROW_MAX_RETRIES`), each time with a different seed (`seed + attempt`) so vLLM does not repeat the same broken output. Rows still broken after that go in `failed_ids`. Token usage includes the retries.
+- Merge step (when `merge_words=true`): the top 300 words are sent to the model once more (temperature 0, JSON-schema constrained) to group words that mean the same thing (spelling variants, abbreviations like `นายกฯ`/`นายกรัฐมนตรี`, Thai/English forms like `ไอโฟน`/`iPhone`). Groups are validated (members must be real words from the list, each word in at most one group, at least 2 members), every member is renamed to the group's canonical word in all rows, and counts are summed again. If the merge reply is not valid JSON the un-merged result is kept. Token usage includes this extra call.
+- Returns (once done) a result with `input_rows`, `empty_rows`, `used_rows`, `trimmed`, `unique_words_before_merge`, `unique_words`, `merge_applied`, `merged_groups` (`[{"word", "members", "count"}, ...]`), `words` (`[{"word", "count"}, ...]` sorted by count, highest first), `per_id` (words per input row, after merging), `retried_ids` (rows that needed at least one retry), and `failed_ids` (rows still not valid JSON after all retries)
 
 ### `GET /result/{task_id}`
-Fetch the status/result of a queued task. Response includes `status` (`queued`, `running`, `done`, `error`), and once done, `time_used_ms`, `token_usage`, and `result`.
+Fetch the status/result of a queued task. Response includes `status` (`queued`, `running`, `done`, `error`), and once done, `time_used_ms`, `input_token`, `output_token`, `total_token` (tokens used by the task: prompt, generated, and their sum), `token_usage` (same numbers as `prompt_tokens` / `completion_tokens` / `total_tokens`, kept for backward compatibility), and `result`.
 
 ### `GET /queue`
 List tasks from the current run plus results saved on disk, newest first.

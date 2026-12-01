@@ -7,3 +7,4 @@ result/
 *.log
 *.log*
 logs/*
+WORDCLOUD_CONTEXT.md

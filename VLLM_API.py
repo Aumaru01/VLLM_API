@@ -160,7 +160,7 @@ async def _worker() -> None:
             elif task_type == "wordcloud":
                 handler_result = await asyncio.to_thread(
                     MODEL_STATE["run_wordcloud"],
-                    job["ids"], job["texts"], job["input_rows"], job["max_tokens"], job["temperature"])
+                    job["ids"], job["texts"], job["input_rows"], job["empty_rows"], job["trimmed"], job["merge_words"], job["max_tokens"], job["temperature"])
 
             else:
                 raise ValueError(f"Unknown task_type: {task_type}")
@@ -172,10 +172,18 @@ async def _worker() -> None:
                 **task_store[task_id],
                 "status": "done",
                 "time_used_ms": time_used_ms,
+                "input_token": token_usage.get("prompt_tokens", 0),
+                "output_token": token_usage.get("completion_tokens", 0),
+                "total_token": token_usage.get("total_tokens", 0),
                 "token_usage": token_usage,
                 "result": result,
             }
-            logger.info(f"[Job done] task_id={task_id} task_type={task_type} time_used_ms={time_used_ms}")
+            logger.info(
+                f"[Job done] task_id={task_id} task_type={task_type} time_used_ms={time_used_ms} "
+                f"input_token={task_store[task_id]['input_token']} "
+                f"output_token={task_store[task_id]['output_token']} "
+                f"total_token={task_store[task_id]['total_token']}"
+            )
         except Exception as e:
             task_store[task_id] = {**task_store[task_id], "status": "error", "error": str(e)}
             logger.exception(f"[Job error] task_id={task_id} task_type={task_type}: {e}")

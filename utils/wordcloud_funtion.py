@@ -1,10 +1,12 @@
 import re
 import html
+import json
 import unicodedata
 from collections import Counter
 
 WORDCLOUD_MAX_ROWS = 1000
 WORDCLOUD_DEFAULT_MAX_TOKENS = 1024
+WORDCLOUD_ROW_MAX_RETRIES = 3        # extra attempts for a row whose output is not valid JSON
 
 # Structured-output schema the model must follow for each text
 WORDCLOUD_JSON_SCHEMA = {
@@ -109,6 +111,17 @@ def generate_wordcloud_prompt(text: str) -> str:
     )
 
 
+def parse_wordcloud_output(raw: str):
+    """Return the row's word list, or None if the model output is unusable (-> retry)."""
+    try:
+        parsed = json.loads(raw.strip())
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("words"), list):
+        return None
+    return parsed["words"]
+
+
 def _normalize_word(word: str) -> str:
     return re.sub(r"\s+", " ", str(word)).strip().lower()
 
@@ -131,3 +144,94 @@ def aggregate_wordcloud(per_text_words: list[list[dict]]) -> list[dict]:
             counter[key] += count
             display.setdefault(key, str(item["word"]).strip())
     return [{"word": display[k], "count": c} for k, c in counter.most_common()]
+
+
+# ============================================================
+# Merge step: one extra LLM call that groups words meaning the same thing
+# (spelling variants, abbreviations, Thai/English forms of the same name)
+# ============================================================
+WORDCLOUD_MERGE_TOP_N = 300          # only the top-N words (by count) are sent to the merge call
+WORDCLOUD_MERGE_MAX_TOKENS = 4096
+WORDCLOUD_MERGE_TEMPERATURE = 0.0    # grouping should be stable, not creative
+
+WORDCLOUD_MERGE_JSON_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "groups": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "canonical": {"type": "string"},
+                    "members": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["canonical", "members"],
+            },
+        }
+    },
+    "required": ["groups"],
+}
+
+
+def generate_wordcloud_merge_prompt(words: list[dict]) -> str:
+    word_lines = "\n".join(f"- {w['word']} ({w['count']})" for w in words)
+    return (
+        "คุณเป็นผู้เชี่ยวชาญด้าน Natural Language Processing ภาษาไทยและภาษาอังกฤษ\n"
+        "ด้านล่างคือรายการคำสำคัญที่สกัดจากข้อความหลายชิ้นเพื่อทำ Word Cloud (ตัวเลขในวงเล็บคือจำนวนครั้ง)\n"
+        "คำสั่ง:\n"
+        "- จัดกลุ่มคำที่หมายถึงสิ่งเดียวกัน เช่น คำที่สะกดต่างกัน คำย่อกับคำเต็ม (นายกฯ / นายกรัฐมนตรี) "
+        "ชื่อเดียวกันที่เขียนเป็นภาษาไทยและภาษาอังกฤษ (ไอโฟน / iPhone)\n"
+        "- ห้ามรวมคำที่แค่เกี่ยวข้องกันแต่ไม่ใช่สิ่งเดียวกัน เช่น iPhone กับ Samsung, ราคา กับ ราคาน้ำมัน, รถยนต์ กับ รถไฟฟ้า\n"
+        "- members ต้องคัดลอกคำจากรายการให้ตรงทุกตัวอักษร และแต่ละกลุ่มต้องมีอย่างน้อย 2 คำ\n"
+        "- คำหนึ่งอยู่ได้เพียงกลุ่มเดียว คำที่ไม่มีคำอื่นที่หมายถึงสิ่งเดียวกันไม่ต้องใส่\n"
+        "- canonical คือคำหลักของกลุ่ม ต้องเป็นหนึ่งใน members เลือกคำที่ชัดเจนและพบบ่อยที่สุด\n"
+        "- ตอบเป็น JSON รูปแบบ {\"groups\": [{\"canonical\": \"คำหลัก\", \"members\": [\"คำ1\", \"คำ2\"]}]} เท่านั้น "
+        "ถ้าไม่มีคำที่ต้องรวมให้ตอบ {\"groups\": []}\n"
+        f"รายการคำ:\n{word_lines}"
+    )
+
+
+def build_merge_map(groups, words: list[dict]) -> tuple[dict[str, str], list[dict]]:
+    """Validate the LLM's groups against the real word list.
+
+    Returns (mapping normalized_word -> canonical display word, accepted groups).
+    Members not in the list are ignored (no hallucinated words), a word joins at
+    most one group, a group needs >= 2 real members, and a canonical that is not
+    one of the members is replaced by the member with the highest count.
+    """
+    known = {_normalize_word(w["word"]): w for w in words}
+    used: set[str] = set()
+    mapping: dict[str, str] = {}
+    accepted: list[dict] = []
+    if not isinstance(groups, list):
+        return mapping, accepted
+    for g in groups:
+        if not isinstance(g, dict) or not isinstance(g.get("members"), list):
+            continue
+        members: list[str] = []
+        for m in g["members"]:
+            key = _normalize_word(m)
+            if key in known and key not in used and key not in members:
+                members.append(key)
+        if len(members) < 2:
+            continue
+        canon_key = _normalize_word(g.get("canonical", ""))
+        if canon_key not in members:
+            canon_key = max(members, key=lambda k: known[k]["count"])
+        canonical = known[canon_key]["word"]
+        for key in members:
+            mapping[key] = canonical
+            used.add(key)
+        accepted.append({"word": canonical, "members": [known[k]["word"] for k in members]})
+    return mapping, accepted
+
+
+def apply_merge_map(words: list[dict], mapping: dict[str, str]) -> list[dict]:
+    """Rename words to their canonical form, then sum duplicates (within one list)."""
+    renamed = []
+    for item in words:
+        if not isinstance(item, dict):
+            continue
+        key = _normalize_word(item.get("word", ""))
+        renamed.append({**item, "word": mapping[key]} if key in mapping else item)
+    return aggregate_wordcloud([renamed])
